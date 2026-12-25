@@ -1,0 +1,45 @@
+# Manual only: copy the published installers into a draft release, after checking SHA-256.
+name: release-assets
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, for example 0.1.121
+        required: true
+        type: string
+      sha256sums:
+        description: 'Five entries "<sha256>  <file>", separated by ";"'
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency: release-assets
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      V: ${{ inputs.version }}
+      SUMS: ${{ inputs.sha256sums }}
+    steps:
+      - name: Check input, download, verify, upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad version"; exit 1; }
+          [ "$(gh release view "v$V" --json isDraft --jq .isDraft)" = true ] || { echo "v$V is not a draft"; exit 1; }
+          mkdir pkg && cd pkg
+          tr ';' '\n' <<< "$SUMS" | sed 's/^ *//; s/ *$//; /^$/d' > ../sums.txt
+          for f in arm64.dmg arm64.zip win-x64-setup.exe win-x64.zip win-x64-portable.exe; do
+            grep -Eq "^[0-9a-f]{64}  ZHITONG-${V//./\\.}-${f//./\\.}$" ../sums.txt || { echo "missing $f"; exit 1; }
+          done
+          [ "$(wc -l < ../sums.txt)" -eq 5 ] || { echo "need exactly five files"; exit 1; }
+          while read -r _ name; do
+            case "$name" in *-arm64.*) os=mac ;; *) os=win ;; esac
+            curl -fSL --retry 5 --retry-all-errors --max-time 600 -o "$name" "https://zhitong-api.xingyuzhitong.com/v1/download/$os/$name"
+          done < ../sums.txt
+          sha256sum --strict -c ../sums.txt
+          gh release upload "v$V" ./* --clobber
+          gh release view "v$V" --json assets --jq '.assets[] | "\(.name) \(.size) \(.digest)"'
